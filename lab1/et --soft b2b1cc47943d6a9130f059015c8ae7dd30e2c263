@@ -1,0 +1,17 @@
+[33mcommit c633e442d068ada6390d47979a3b8969b8615f62[m[33m ([m[1;36mHEAD[m[33m -> [m[1;32mmain[m[33m)[m
+Author: Andrey Fedyunin <anna.vs.andrey@gmail.com>
+Date:   Wed Oct 28 17:21:31 2026 +0300
+
+    Исправлен AI_USAGE
+
+[33mcommit 1be7c238c593036de8dc961bac89327ec0b0b46b[m[33m ([m[1;31morigin/main[m[33m, [m[1;31morigin/HEAD[m[33m)[m
+Author: Andrey Fedyunin <anna.vs.andrey@gmail.com>
+Date:   Wed Oct 28 17:17:43 2026 +0300
+
+    Исправленный README
+
+[33mcommit b2b1cc47943d6a9130f059015c8ae7dd30e2c263[m[33m ([m[1;33mtag: [m[1;33mstage-a[m[33m, [m[1;33mtag: [m[1;33mlab-1[m[33m)[m
+Author: Andrey Fedyunin <anna.vs.andrey@gmail.com>
+Date:   Thu Oct 22 18:48:39 2026 +0300
+
+    Выполнена ЛР 1: пакет labcheck, тесты, анализаторы
