@@ -2,7 +2,7 @@
 
 Траектория: **Python Core**, основной уровень.
 
-Расширение пакета `labcheck` потоковым чтением JSONL, извлечением признаков кода через `tokenize` и `ast`, попарным сравнением по коэффициенту Жаккара на 3-граммах, учётом шаблонов и повторных загрузок, а также воспроизводимой оценкой качества и производительности. Код студентов не выполняется.
+Расширение пакета `labcheck` потоковым чтением JSONL, извлечением признаков через `tokenize` и `ast`, сравнением по коэффициенту Жаккара, выдачей top-k и воспроизводимой оценкой качества. Чтение исходных сдач использует модель и валидатор ЛР 1. Код обрабатывается как данные.
 
 ## Установка
 
@@ -16,15 +16,15 @@ pip install -e .
 
 ## Запуск
 
-```bash
-# тесты
-PYTHONPATH=src python -m unittest discover -s tests -v
-# или через pytest:
-pytest
-
-# оценка порогов на tune, метрики на eval и замеры производительности (100, 1000, 5000)
-PYTHONPATH=src python -m labcheck.cli --submissions data/corpus_submissions.jsonl --pairs data/corpus_pairs.jsonl --out data/eval_summary.json
+```powershell
+$env:PYTHONPATH = "src"
+python -m unittest discover -s tests -v
+python -m labcheck.cli --submissions data/corpus_submissions.jsonl --pairs data/corpus_pairs.jsonl --out data/eval_summary.json
+python -m labcheck.cli --top-for s13 --top-k 5 --method ast
+python -m labcheck.cli --submissions ../lab1/data/submissions.jsonl --top-for sub-001 --top-k 5
 ```
+
+Для сдач ЛР 1 идентификатор передаётся в `--top-for`; можно взять любую принятую запись из `../lab1/data/submissions.jsonl`. Некорректные строки пропускаются и перечисляются в `submission_errors`. Пары со ссылкой на пропущенную сдачу исключаются из расчёта и перечисляются в `skipped_pairs`. Top-k выдаёт работы других студентов по тому же заданию, сортируя определённые оценки по убыванию.
 
 ## Формат корпуса и пар
 
@@ -47,7 +47,7 @@ PYTHONPATH=src python -m labcheck.cli --submissions data/corpus_submissions.json
 ```text
 src/labcheck/
   models.py      dataclass: Submission, CodeFeatures, PairComparison, EvidenceSpan
-  pipeline.py    потоковое чтение JSONL, токенизация, шаблоны, AST-нормализация и быстрый обход
+  pipeline.py    потоковое чтение JSONL, токены, шаблоны и эквивалентные варианты нормализации AST
   similarity.py  Jaccard по 3-граммам, правила сравнения, откат при SyntaxError, evidence
   eval_bench.py  подбор порога на tune, метрики на eval, cProfile, tracemalloc и бенчмарк
   cli.py         запуск оценки качества и профилирования с сохранением отчёта в JSON
@@ -63,5 +63,6 @@ AI_USAGE.md      отметка об использовании ИИ
 |---|---|
 | Пустое объединение 3-грамм | Возвращается `score = None` (`null` в JSON) с причиной `insufficient_data_empty_union` |
 | Разрешённый шаблон (`template_only`) | Общие 3-граммы шаблона выделяются отдельно; совпадение только по шаблону не выставляет `review_required` |
-| `SyntaxError` в AST-анализе | Откат на токенный baseline с `fallback_used = True` и текстом ошибки в `reason` |
+| `SyntaxError` или `IndentationError` | Откат на токены с токеновым порогом и объяснением в `reason`. Сохраняются токены, прочитанные до ошибки |
 | `self-match` и повторные сдачи | `self-match` исключён; повторные версии одного студента в одном `assignment_id` учитываются отдельно |
+| Evidence | `start_line` и `end_line` относятся к левой сдаче, `right_start_line` и `right_end_line` к правой. Для AST диапазон охватывает исходные операторы, содержащие 3-грамму |

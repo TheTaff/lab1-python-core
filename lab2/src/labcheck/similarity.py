@@ -39,15 +39,17 @@ def compare_pair_tokens(
 
     evidence: list[EvidenceSpan] = []
     for gram in sorted(inter)[:8]:
-        l_span = left.token_line_spans.get(gram, [1, 1])
-        r_span = right.token_line_spans.get(gram, [1, 1])
+        l_span = left.token_line_spans[gram]
+        r_span = right.token_line_spans[gram]
         kind = "template_overlap" if gram in tpl_common else "token_3gram"
         evidence.append(
             EvidenceSpan(
-                start_line=min(l_span[0], r_span[0]),
-                end_line=max(l_span[1], r_span[1]),
+                start_line=l_span[0],
+                end_line=l_span[1],
                 kind=kind,
-                detail=f"L:{l_span[0]}-{l_span[1]}, R:{r_span[0]}-{r_span[1]} | {' '.join(gram)}",
+                detail=" ".join(gram),
+                right_start_line=r_span[0],
+                right_end_line=r_span[1],
             )
         )
 
@@ -76,12 +78,14 @@ def compare_pair_ast(
     right: CodeFeatures,
     threshold: float = 0.70,
     same_student_reupload: bool = False,
+    *,
+    token_threshold: float = 0.65,
 ) -> PairComparison:
     if left.ast_ngrams is None or right.ast_ngrams is None:
         fb = compare_pair_tokens(
             left,
             right,
-            threshold=threshold,
+            threshold=token_threshold,
             same_student_reupload=same_student_reupload,
         )
         fb.method = "ast_fallback_token"
@@ -111,12 +115,14 @@ def compare_pair_ast(
 
     evidence = [
         EvidenceSpan(
-            start_line=1,
-            end_line=1,
+            start_line=left.ast_line_spans[gram][0],
+            end_line=left.ast_line_spans[gram][1],
             kind="ast_node",
             detail=" ".join(gram),
+            right_start_line=right.ast_line_spans[gram][0],
+            right_end_line=right.ast_line_spans[gram][1],
         )
-        for gram in sorted(inter)[:8]
+        for gram in sorted(inter & left.ast_line_spans.keys() & right.ast_line_spans.keys())[:8]
     ]
     needs_review = (score >= threshold) and (not template_only) and (not same_student_reupload)
     return PairComparison(
@@ -139,6 +145,8 @@ def compare_all_in_assignment(
     features: list[CodeFeatures],
     method: str = "token",
     threshold: float = 0.65,
+    *,
+    token_threshold: float = 0.65,
 ) -> tuple[list[PairComparison], list[PairComparison]]:
     """
     Возвращает два списка:
@@ -161,7 +169,8 @@ def compare_all_in_assignment(
                     continue
                 is_reupload = a.student_id == b.student_id
                 if method == "ast":
-                    res = compare_pair_ast(a, b, threshold=threshold, same_student_reupload=is_reupload)
+                    res = compare_pair_ast(a, b, threshold=threshold, same_student_reupload=is_reupload,
+                                           token_threshold=token_threshold)
                 else:
                     res = compare_pair_tokens(a, b, threshold=threshold, same_student_reupload=is_reupload)
                 if is_reupload:
@@ -170,3 +179,23 @@ def compare_all_in_assignment(
                     cross_student.append(res)
 
     return cross_student, same_student_versions
+
+
+def top_candidates(
+    target: CodeFeatures, features: list[CodeFeatures], *, limit: int = 5,
+    method: str = "ast", threshold: float = 0.70, token_threshold: float = 0.65,
+) -> list[PairComparison]:
+    if limit < 1:
+        raise ValueError("limit должен быть положительным")
+    candidates = []
+    for candidate in features:
+        if (candidate.assignment_id != target.assignment_id or candidate.submission_id == target.submission_id
+                or candidate.student_id == target.student_id):
+            continue
+        if method == "ast":
+            result = compare_pair_ast(target, candidate, threshold, token_threshold=token_threshold)
+        else:
+            result = compare_pair_tokens(target, candidate, threshold)
+        if result.score is not None:
+            candidates.append(result)
+    return sorted(candidates, key=lambda match: (-match.score, match.right_id))[:limit]

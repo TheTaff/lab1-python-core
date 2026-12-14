@@ -20,6 +20,8 @@ class EvidenceSpan:
     end_line: int
     kind: str  # "token_3gram" | "ast_node" | "template_overlap"
     detail: str
+    right_start_line: int
+    right_end_line: int
 
 
 @dataclass
@@ -35,6 +37,7 @@ class CodeFeatures:
     ast_error: str | None = None
     fallback_used: bool = False
     is_empty: bool = False
+    ast_line_spans: dict[tuple[str, ...], tuple[int, int]] = field(default_factory=dict)
 
 
 @dataclass

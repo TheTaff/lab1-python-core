@@ -10,83 +10,74 @@ import time
 import tracemalloc
 from pathlib import Path
 
-from labcheck.models import Submission
+from labcheck.models import CodeFeatures, Submission
 from labcheck.pipeline import build_features, extract_template_ngrams, iter_feature_pipeline, iter_submissions
 from labcheck.similarity import compare_pair_ast, compare_pair_tokens
 
 
-def load_templates(jsonl_path: str | Path) -> dict[str, set[tuple[str, ...]]]:
+def load_templates(jsonl_path: str | Path, *, errors: list[dict] | None = None) -> dict[str, set[tuple[str, ...]]]:
     templates: dict[str, set[tuple[str, ...]]] = {}
-    for sub in iter_submissions(jsonl_path):
+    for sub in iter_submissions(jsonl_path, errors=errors):
         if sub.is_template:
-            templates[sub.assignment_id] = extract_template_ngrams(sub.code)
+            templates.setdefault(sub.assignment_id, set()).update(extract_template_ngrams(sub.code))
     return templates
 
 
+def load_index(submissions_path: str | Path, *, errors: list[dict] | None = None) -> dict[str, CodeFeatures]:
+    templates = load_templates(submissions_path, errors=errors)
+    return {f.submission_id: f for f in iter_feature_pipeline(submissions_path, templates)}
+
+
+def load_pairs(path: str | Path) -> list[dict]:
+    with Path(path).open("r", encoding="utf-8") as source:
+        return [json.loads(line) for line in source if line.strip()]
+
+
 def evaluate_pairs(
-    submissions_path: str | Path,
-    pairs_path: str | Path,
-    method: str,
-    threshold: float,
-    split_filter: str,
+    submissions_path: str | Path, pairs_path: str | Path, method: str, threshold: float,
+    split_filter: str, *, token_threshold: float | None = None,
 ) -> dict:
-    templates = load_templates(submissions_path)
-    feat_map = {
-        f.submission_id: f
-        for f in iter_feature_pipeline(submissions_path, templates_by_assignment=templates, fast_ast=True)
-    }
-
-    tp = fp = tn = fn = undefined_cnt = 0
     errors: list[dict] = []
+    index, pairs = load_index(submissions_path, errors=errors), load_pairs(pairs_path)
+    if token_threshold is None:
+        token_threshold = tune_index(index, pairs, "token")[0] if method == "ast" else 0.65
+    result = evaluate_index(index, pairs, method, threshold, split_filter, token_threshold=token_threshold)
+    result["submission_errors"] = errors
+    return result
 
-    with Path(pairs_path).open("r", encoding="utf-8") as fh:
-        for line in fh:
-            if not line.strip():
-                continue
-            pair = json.loads(line)
-            if pair.get("split") != split_filter:
-                continue
 
-            left = feat_map[pair["left_id"]]
-            right = feat_map[pair["right_id"]]
-            reupload = left.student_id == right.student_id
-
-            if method == "ast":
-                cmp_res = compare_pair_ast(left, right, threshold=threshold, same_student_reupload=reupload)
-            else:
-                cmp_res = compare_pair_tokens(left, right, threshold=threshold, same_student_reupload=reupload)
-
-            expected = bool(pair["derivation_relation"])
-            if cmp_res.score is None:
-                undefined_cnt += 1
-                predicted = False
-            else:
-                predicted = cmp_res.review_required
-
-            if predicted and expected:
-                tp += 1
-            elif predicted and not expected:
-                fp += 1
-                errors.append({
-                    "type": "FP",
-                    "left_id": pair["left_id"],
-                    "right_id": pair["right_id"],
-                    "score": cmp_res.score,
-                    "template_only": pair.get("template_only", False),
-                    "note": pair.get("note", ""),
-                })
-            elif not predicted and not expected:
-                tn += 1
-            else:
-                fn += 1
-                errors.append({
-                    "type": "FN",
-                    "left_id": pair["left_id"],
-                    "right_id": pair["right_id"],
-                    "score": cmp_res.score,
-                    "template_only": pair.get("template_only", False),
-                    "note": pair.get("note", ""),
-                })
+def evaluate_index(index: dict[str, CodeFeatures], pairs: list[dict], method: str,
+                   threshold: float, split_filter: str, *, token_threshold: float = 0.65) -> dict:
+    tp = fp = tn = fn = undefined_cnt = 0
+    errors, skipped = [], []
+    for pair in pairs:
+        if pair.get("split") != split_filter:
+            continue
+        left, right = index.get(pair["left_id"]), index.get(pair["right_id"])
+        if left is None or right is None or left.assignment_id != right.assignment_id or left is right:
+            skipped.append({"left_id": pair["left_id"], "right_id": pair["right_id"]})
+            continue
+        reupload = left.student_id == right.student_id
+        if method == "ast":
+            result = compare_pair_ast(left, right, threshold, reupload, token_threshold=token_threshold)
+        else:
+            result = compare_pair_tokens(left, right, threshold, reupload)
+        expected = pair["derivation_relation"]
+        predicted = result.review_required
+        undefined_cnt += result.score is None
+        if expected and predicted:
+            tp += 1
+        elif not expected and not predicted:
+            tn += 1
+        else:
+            fp += predicted
+            fn += not predicted
+            errors.append({
+                "type": "FP" if predicted else "FN", "left_id": pair["left_id"], "right_id": pair["right_id"],
+                "score": result.score, "template_only": pair.get("template_only", False),
+                "shared_template_ngrams": len(left.template_ngrams & right.template_ngrams),
+                "note": pair.get("note", ""),
+            })
 
     total = tp + fp + tn + fn
     precision = tp / (tp + fp) if (tp + fp) else 0.0
@@ -105,19 +96,24 @@ def evaluate_pairs(
         "undefined_count": undefined_cnt,
         "undefined_rate": round(undefined_rate, 4),
         "errors": errors,
+        "skipped_pairs": skipped,
     }
 
 
+def tune_index(index: dict[str, CodeFeatures], pairs: list[dict], method: str,
+               *, token_threshold: float = 0.65) -> tuple[float, list[float]]:
+    results = [evaluate_index(index, pairs, method, step / 100, "tune", token_threshold=token_threshold)
+               for step in range(20, 95, 5)]
+    best_f1 = max(result["f1"] for result in results)
+    best = [result["threshold"] for result in results if result["f1"] == best_f1]
+    center = (best[0] + best[-1]) / 2
+    return min(best, key=lambda threshold: (round(abs(threshold - center), 9), -threshold)), best
+
+
 def tune_threshold(submissions_path: str | Path, pairs_path: str | Path, method: str) -> float:
-    best_th = 0.5
-    best_f1 = -1.0
-    for step in range(20, 95, 5):
-        th = step / 100.0
-        res = evaluate_pairs(submissions_path, pairs_path, method=method, threshold=th, split_filter="tune")
-        if res["f1"] > best_f1:
-            best_f1 = res["f1"]
-            best_th = th
-    return best_th
+    index, pairs = load_index(submissions_path), load_pairs(pairs_path)
+    token_threshold = tune_index(index, pairs, "token")[0] if method == "ast" else 0.65
+    return tune_index(index, pairs, method, token_threshold=token_threshold)[0]
 
 
 def generate_synthetic_submissions(count: int, seed: int = 42) -> list[Submission]:

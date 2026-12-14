@@ -3,15 +3,64 @@ from __future__ import annotations
 import json
 import unittest
 from pathlib import Path
+from tempfile import TemporaryDirectory
 
 from labcheck.models import Submission
 from labcheck.pipeline import build_features, extract_template_ngrams, iter_submissions
-from labcheck.similarity import compare_all_in_assignment, compare_pair_ast, compare_pair_tokens
+from labcheck.similarity import compare_all_in_assignment, compare_pair_ast, compare_pair_tokens, top_candidates
 
 DATA_DIR = Path(__file__).resolve().parent.parent / "data"
 
 
 class TestLab2Similarity(unittest.TestCase):
+    def test_ast_optimization_preserves_grams_and_provenance(self) -> None:
+        corpus = list(iter_submissions(DATA_DIR / "corpus_submissions.jsonl"))
+        complex_code = '''@wrapper("with,a,comma")
+async def solve(value: int) -> str:
+    class Nested:
+        item = value + 1
+    return f"{Nested.item}"
+'''
+        corpus.append(Submission("extra", "hw1", "extra", 1, "extra", complex_code))
+        for submission in corpus:
+            with self.subTest(submission=submission.submission_id):
+                self.assertEqual(build_features(submission, fast_ast=False), build_features(submission))
+
+    def test_distinct_source_coordinates_and_top_k(self) -> None:
+        code = "def f(x):\n    return x + 1\n"
+        features = [build_features(Submission(key, assignment, student, 1, key, prefix + code))
+                    for key, assignment, student, prefix in (
+                        ("target", "hw", "s1", ""), ("right", "hw", "s2", "\n" * 20),
+                        ("repeat", "hw", "s1", ""), ("other", "x", "s2", ""),
+                    )]
+        for method in ("token", "ast"):
+            matches = top_candidates(features[0], features, method=method)
+            self.assertEqual([match.right_id for match in matches], ["right"])
+            self.assertTrue(matches[0].evidence)
+            for evidence in matches[0].evidence:
+                self.assertTrue(1 <= evidence.start_line <= evidence.end_line <= 2)
+                self.assertTrue(21 <= evidence.right_start_line <= evidence.right_end_line <= 22)
+
+    def test_indentation_error_uses_token_threshold_and_retains_prefix(self) -> None:
+        broken = "def f(x):\n    a = x + 1\n  return a\n"
+        left = build_features(Submission("a", "hw", "s1", 1, "a", broken))
+        right = build_features(Submission("b", "hw", "s2", 1, "b", broken))
+        result = compare_pair_ast(left, right, threshold=1.1, token_threshold=0.5)
+        self.assertTrue(result.fallback_used)
+        self.assertEqual(result.score, 1.0)
+        self.assertTrue(result.review_required)
+        self.assertIn("IndentationError", result.reason)
+
+    def test_lab1_jsonl_skips_bad_line_with_diagnostic(self) -> None:
+        with TemporaryDirectory() as folder:
+            file = Path(folder) / "mixed.jsonl"
+            sample = (DATA_DIR.parent.parent / "lab1/data/submissions.jsonl").read_text(encoding="utf-8").splitlines()
+            file.write_text(sample[0] + "\n{broken\n" + sample[1] + "\n", encoding="utf-8")
+            errors = []
+            self.assertEqual([item.submission_id for item in iter_submissions(file, errors=errors)],
+                             ["sub-001", "sub-002"])
+            self.assertEqual([(error["line"], error["code"]) for error in errors], [(2, "invalid_json")])
+
     def test_exact_copy_max_score(self) -> None:
         code = "def f(x):\n    y = x + 1\n    return y * 2\n"
         f1 = build_features(Submission("a", "hw1", "st1", 1, "fam1", code))

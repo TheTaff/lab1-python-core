@@ -8,6 +8,8 @@ from pathlib import Path
 from typing import Iterator
 
 from labcheck.models import CodeFeatures, Submission
+from labcheck.lab1_intake.errors import IntakeError
+from labcheck.lab1_intake.parser import parse_dict
 
 _SKIP_TOKEN_TYPES = {
     tokenize.ENCODING,
@@ -20,26 +22,47 @@ _SKIP_TOKEN_TYPES = {
 }
 
 
-def iter_submissions(jsonl_path: str | Path) -> Iterator[Submission]:
+def iter_submissions(jsonl_path: str | Path, *, errors: list[dict] | None = None) -> Iterator[Submission]:
     """Ленивое чтение JSONL построчно через генератор без загрузки всего корпуса в память."""
     path = Path(jsonl_path)
-    with path.open("r", encoding="utf-8") as fh:
+    with path.open("rb") as fh:
         for line_no, raw_line in enumerate(fh, start=1):
             stripped = raw_line.strip()
             if not stripped:
                 continue
-            payload = json.loads(stripped)
-            if "submission_id" not in payload or "code" not in payload:
-                raise ValueError(f"Строка {line_no}: нет обязательных полей submission_id/code")
-            yield Submission(
-                submission_id=str(payload["submission_id"]),
-                assignment_id=str(payload.get("assignment_id", "default")),
-                student_id=str(payload.get("student_id", "unknown")),
-                attempt=int(payload.get("attempt", 1)),
-                family_id=str(payload.get("family_id", payload["submission_id"])),
-                code=str(payload["code"]),
-                is_template=bool(payload.get("is_template", False)),
-            )
+            try:
+                yield _parse_submission(json.loads(stripped))
+            except (json.JSONDecodeError, UnicodeDecodeError) as exc:
+                if errors is not None:
+                    errors.append({"line": line_no, "code": "invalid_json", "message": str(exc)})
+            except IntakeError as exc:
+                if errors is not None:
+                    errors.append({"line": line_no, **exc.to_dict()})
+
+
+def _parse_submission(payload: object) -> Submission:
+    if not isinstance(payload, dict):
+        raise IntakeError("invalid_type", "ожидался объект сдачи")
+    if {"submitted_at", "text", "ai_declaration"} & payload.keys():
+        accepted = parse_dict(payload)
+        return Submission(
+            accepted.submission_id, accepted.assignment_id, accepted.student_id, 1,
+            accepted.submission_id, accepted.code,
+        )
+    fields = {"submission_id", "assignment_id", "student_id", "family_id", "attempt", "code", "is_template"}
+    unknown = payload.keys() - fields
+    if unknown:
+        raise IntakeError("unknown_field", f"неизвестное поле {min(unknown)}")
+    for key in ("submission_id", "assignment_id", "student_id", "family_id", "code"):
+        if key not in payload:
+            raise IntakeError("missing_field", f"нет поля {key}", key)
+        if not isinstance(payload[key], str) or (key != "code" and not payload[key].strip()):
+            raise IntakeError("invalid_type", f"некорректное поле {key}", key)
+    if type(payload.get("attempt")) is not int or payload["attempt"] < 1:
+        raise IntakeError("invalid_type", "attempt должен быть положительным целым", "attempt")
+    if type(payload.get("is_template", False)) is not bool:
+        raise IntakeError("invalid_type", "is_template должен быть булевым", "is_template")
+    return Submission(**payload)
 
 
 def _extract_token_stream(code: str) -> list[tuple[str, int]]:
@@ -48,9 +71,9 @@ def _extract_token_stream(code: str) -> list[tuple[str, int]]:
         return []
 
     tokens: list[tuple[str, int]] = []
-    reader = io.BytesIO(code.encode("utf-8")).readline
+    reader = io.StringIO(code).readline
     try:
-        for tok in tokenize.tokenize(reader):
+        for tok in tokenize.generate_tokens(reader):
             if tok.type in _SKIP_TOKEN_TYPES:
                 continue
             if tok.type == tokenize.NAME:
@@ -65,7 +88,7 @@ def _extract_token_stream(code: str) -> list[tuple[str, int]]:
                 norm = f"TOK:{tokenize.tok_name[tok.type]}"
             line_no = tok.start[0] if tok.start else 1
             tokens.append((norm, line_no))
-    except tokenize.TokenError:
+    except (tokenize.TokenError, SyntaxError):
         # Возвращаем токены, собранные до синтаксического обрыва, чтобы работал token fallback
         pass
     return tokens
@@ -81,16 +104,14 @@ def _make_ngrams_with_lines(
         return ngrams, spans
 
     for i in range(len(items) - n + 1):
-        chunk = items[i : i + n]
-        gram = tuple(t for t, _ in chunk)
+        gram = tuple(t for t, _ in items[i : i + n])
         ngrams.add(gram)
-        lines = [ln for _, ln in chunk]
+        start, end = items[i][1], items[i + n - 1][1]
         existing = spans.get(gram)
         if existing is None:
-            spans[gram] = [min(lines), max(lines)]
+            spans[gram] = [start, end]
         else:
-            existing[0] = min(existing[0], min(lines))
-            existing[1] = max(existing[1], max(lines))
+            existing[1] = end
     return ngrams, spans
 
 
@@ -128,61 +149,67 @@ class _NameNormalizer(ast.NodeTransformer):
         return self.generic_visit(node)
 
 
-def _extract_ast_ngrams_unoptimized(code: str, n: int = 3) -> tuple[set[tuple[str, ...]] | None, str | None]:
-    """Базовый (неоптимизированный) вариант разбора AST через текстовый дамп ast.dump()."""
+def _normalize_ast(tree: ast.AST) -> None:
+    """Сохраняет порядок NodeTransformer без пересборки списков узлов."""
+    names: dict[str, str] = {}
+    fields = {ast.Name: "id", ast.arg: "arg", ast.FunctionDef: "name",
+              ast.AsyncFunctionDef: "name", ast.ClassDef: "name"}
+    stack = [tree]
+    while stack:
+        node = stack.pop()
+        field = fields.get(type(node))
+        if field is not None:
+            name = getattr(node, field)
+            if name not in names:
+                names[name] = f"id_{len(names)}"
+            setattr(node, field, names[name])
+        stack.extend(reversed(list(ast.iter_child_nodes(node))))
+
+
+def _dump_parts(node: ast.AST) -> list[str]:
+    dumped = ast.dump(node, include_attributes=False)
+    return [part for item in dumped.replace("(", " ").replace(")", " ").split(",")
+            if (part := item.strip(" "))]
+
+
+_MODULE_SUFFIX_PARTS = len(_dump_parts(ast.Module(body=[], type_ignores=[]))) - 1
+
+
+def _ast_features(
+    code: str, n: int, fast: bool, with_evidence: bool,
+) -> tuple[set[tuple[str, ...]] | None, str | None, dict[tuple[str, ...], tuple[int, int]]]:
     if not code.strip():
-        return set(), None
+        return set(), None, {}
     try:
         tree = ast.parse(code)
     except SyntaxError as exc:
-        return None, f"SyntaxError: {exc.msg} (line {exc.lineno})"
+        return None, f"{type(exc).__name__}: {exc.msg} (line {exc.lineno})", {}
 
-    normalized = _NameNormalizer().visit(tree)
-    dumped = ast.dump(normalized, include_attributes=False)
-    parts = [p.strip("(), ") for p in dumped.replace("(", " ").replace(")", " ").split(",") if p.strip("(), ")]
-    if len(parts) < n:
-        return set(), None
-    return {tuple(parts[i : i + n]) for i in range(len(parts) - n + 1)}, None
+    if fast:
+        _normalize_ast(tree)
+    else:
+        _NameNormalizer().visit(tree)
+    parts = _dump_parts(tree)
+    locations: list[tuple[int, int]] = []
+    if with_evidence:
+        for index, statement in enumerate(tree.body):
+            span = (statement.lineno, statement.end_lineno or statement.lineno)
+            if fast and index == len(tree.body) - 1:
+                # Последний оператор уже присутствует в дампе модуля.
+                count = len(parts) - len(locations) - _MODULE_SUFFIX_PARTS
+            else:
+                count = len(_dump_parts(statement))
+            locations.extend([span] * count)
 
-
-def _extract_ast_ngrams_fast(code: str, n: int = 3) -> tuple[set[tuple[str, ...]] | None, str | None]:
-    """Оптимизированный вариант: обход ast.walk с нормализацией на лету без промежуточного ast.dump()."""
-    if not code.strip():
-        return set(), None
-    try:
-        tree = ast.parse(code)
-    except SyntaxError as exc:
-        return None, f"SyntaxError: {exc.msg} (line {exc.lineno})"
-
-    mapping: dict[str, str] = {}
-    counter = 0
-
-    def norm(name: str) -> str:
-        nonlocal counter
-        val = mapping.get(name)
-        if val is None:
-            val = f"id_{counter}"
-            mapping[name] = val
-            counter += 1
-        return val
-
-    seq: list[str] = []
-    for node in ast.walk(tree):
-        tname = type(node).__name__
-        if isinstance(node, ast.Name):
-            seq.append(f"{tname}:{norm(node.id)}")
-        elif isinstance(node, ast.arg):
-            seq.append(f"{tname}:{norm(node.arg)}")
-        elif isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)):
-            seq.append(f"{tname}:{norm(node.name)}")
-        elif isinstance(node, ast.Constant):
-            seq.append(f"Const:{type(node.value).__name__}")
-        else:
-            seq.append(tname)
-
-    if len(seq) < n:
-        return set(), None
-    return {tuple(seq[i : i + n]) for i in range(len(seq) - n + 1)}, None
+    grams = set()
+    spans = {}
+    for index in range(len(parts) - n + 1):
+        gram = tuple(parts[index:index + n])
+        grams.add(gram)
+        last = index + n - 1
+        if last < len(locations) and gram not in spans:
+            spans[gram] = (locations[index][0], locations[last][1])
+    return grams, None, spans
 
 
 def extract_template_ngrams(template_code: str, ngram_size: int = 3) -> set[tuple[str, ...]]:
@@ -197,30 +224,15 @@ def build_features(
     template_ngrams: set[tuple[str, ...]] | None = None,
     ngram_size: int = 3,
     fast_ast: bool = True,
+    *,
+    with_evidence: bool = True,
 ) -> CodeFeatures:
     """Конвейер validate -> features для одной сдачи."""
     tpl_set = template_ngrams or set()
-    try:
-        raw_tokens = _extract_token_stream(sub.code)
-    except (tokenize.TokenError, IndentationError) as exc:
-        return CodeFeatures(
-            submission_id=sub.submission_id,
-            assignment_id=sub.assignment_id,
-            student_id=sub.student_id,
-            attempt=sub.attempt,
-            token_ngrams=set(),
-            template_ngrams=set(),
-            token_line_spans={},
-            ast_ngrams=None,
-            ast_error=f"TokenizeError: {exc}",
-            fallback_used=True,
-            is_empty=True,
-        )
-
+    raw_tokens = _extract_token_stream(sub.code)
     token_ngrams, token_spans = _make_ngrams_with_lines(raw_tokens, n=ngram_size)
     tpl_overlap = token_ngrams & tpl_set
-    extractor = _extract_ast_ngrams_fast if fast_ast else _extract_ast_ngrams_unoptimized
-    ast_ngrams, ast_err = extractor(sub.code, n=ngram_size)
+    ast_ngrams, ast_err, ast_spans = _ast_features(sub.code, ngram_size, fast_ast, with_evidence)
     fallback_used = ast_ngrams is None
 
     return CodeFeatures(
@@ -233,6 +245,7 @@ def build_features(
         token_line_spans=token_spans,
         ast_ngrams=ast_ngrams,
         ast_error=ast_err,
+        ast_line_spans=ast_spans,
         fallback_used=fallback_used,
         is_empty=(len(token_ngrams) == 0),
     )
@@ -243,10 +256,12 @@ def iter_feature_pipeline(
     templates_by_assignment: dict[str, set[tuple[str, ...]]] | None = None,
     ngram_size: int = 3,
     fast_ast: bool = True,
+    *,
+    errors: list[dict] | None = None,
 ) -> Iterator[CodeFeatures]:
     """Ленивый конвейер read -> validate -> features."""
     tpl_map = templates_by_assignment or {}
-    for sub in iter_submissions(jsonl_path):
+    for sub in iter_submissions(jsonl_path, errors=errors):
         if sub.is_template:
             continue
         yield build_features(
