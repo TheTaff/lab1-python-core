@@ -1,4 +1,3 @@
-"""Модели данных. Все dataclass заморожены, чтобы объекты нельзя было случайно изменить."""
 
 import hashlib
 import json
@@ -24,7 +23,6 @@ class Submission:
 
     @property
     def content_hash(self) -> str:
-        """Хеш содержимого сдачи. По нему отличаем дубликат от конфликта."""
         payload = {
             "student_id": self.student_id,
             "assignment_id": self.assignment_id,
@@ -48,8 +46,6 @@ class Assignment:
 
 @dataclass(frozen=True)
 class Evidence:
-    """Фрагмент исходного содержимого. Номера строк считаются с 1, границы включительно."""
-
     field: str  # "text" или "code"
     line_start: int
     line_end: int
